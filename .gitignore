@@ -12,3 +12,9 @@ yarn-error.log*
 # Dossiers temporaires
 dist/
 tmp/
+
+# Config locale avec mot de passe BDD (ne jamais versionner)
+config.json
+
+# Anciennes images locales (maintenant sur Cloudinary)
+uploads/

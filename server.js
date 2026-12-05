@@ -1,6 +1,8 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const bodyParser = require('body-parser');
 const initializeModels = require('./models/index').initializeModels;
 
@@ -12,16 +14,48 @@ const categoryRoutes = require('./routes/category.route');
 
 const app = express();
 
-// Configuration CORS
+// Render / Netlify placent l'app derrière un proxy : nécessaire pour que le rate-limit voie la vraie IP
+app.set('trust proxy', 1);
+
+// En-têtes de sécurité HTTP
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+
+// 🔒 CORS : autoriser uniquement votre site. Exemple dans .env / Render :
+//    CORS_ORIGIN=https://votre-site.netlify.app,http://localhost:5173
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+if (allowedOrigins.length === 0) {
+  console.warn('⚠️ CORS_ORIGIN non défini : toutes les origines sont autorisées (à restreindre en production)');
+}
 app.use(cors({
-  origin: '*',
+  origin: allowedOrigins.length ? allowedOrigins : '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-// Body parser avec limite augmentée pour les images
-app.use(bodyParser.json({ limit: '10mb' }));
-app.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
+// Les images passent par multipart/Cloudinary : plus besoin de gros corps JSON (10mb → 1mb)
+app.use(bodyParser.json({ limit: '1mb' }));
+app.use(bodyParser.urlencoded({ extended: true, limit: '1mb' }));
+
+// 🔒 Anti brute-force / spam
+const limiterMessage = (msg) => ({ error: msg });
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false,
+  message: limiterMessage('Trop de tentatives de connexion. Réessayez dans 15 minutes.')
+});
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
+  message: limiterMessage('Trop d\'inscriptions depuis cette adresse. Réessayez plus tard.')
+});
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false,
+  message: limiterMessage('Trop de requêtes. Ralentissez un peu.')
+});
+app.use('/api/auth/login', loginLimiter);
+app.use('/api/auth/register', registerLimiter);
+app.use('/api', apiLimiter);
 
 // Middleware de log (avant tout)
 app.use((req, res, next) => {
@@ -86,9 +120,11 @@ app.use((err, req, res, next) => {
     });
   }
   
-  // Erreur générique
-  res.status(err.status || 500).json({
-    message: err.message || 'Erreur interne du serveur',
+  // Erreur générique : en production on ne renvoie jamais le détail interne
+  const status = err.status || 500;
+  const isProd = process.env.NODE_ENV === 'production';
+  res.status(status).json({
+    message: status >= 500 && isProd ? 'Erreur interne du serveur' : (err.message || 'Erreur interne du serveur'),
     error: process.env.NODE_ENV === 'development' ? err.stack : {}
   });
 });

@@ -1,12 +1,27 @@
 const { Cart, CartProduct, Produit, Category } = require('../models/index');
 
+const MAX_QTY = 100;
+// Entier positif borné (refuse négatifs, décimaux, texte)
+const toQty = (v, def = 1) => {
+  if (v === undefined || v === null || v === '') return def;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_QTY ? n : null;
+};
+const toId = (v) => {
+  const n = Number.parseInt(v, 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+
 // ➕ Ajouter un produit au panier
 exports.addToCart = async (req, res) => {
   try {
     const user = req.user;
-    const { produitId, quantity } = req.body;
+    const produitId = toId(req.body.produitId);
+    const quantity = toQty(req.body.quantity);
 
     if (!user) return res.status(401).json({ error: 'Non autorisé' });
+    if (!produitId || !quantity) return res.status(400).json({ error: 'Produit ou quantité invalide' });
+    if (!(await Produit.findByPk(produitId))) return res.status(404).json({ error: 'Produit non trouvé' });
 
     // Cherche le panier de l'utilisateur
     let cart = await Cart.findOne({ where: { userId: user.id } });
@@ -21,7 +36,7 @@ exports.addToCart = async (req, res) => {
     });
 
     if (item) {
-      item.quantity += quantity;
+      item.quantity = Math.min(item.quantity + quantity, MAX_QTY);
       await item.save();
     } else {
       await CartProduct.create({
@@ -32,8 +47,8 @@ exports.addToCart = async (req, res) => {
     }
     res.status(200).json({ message: "Produit ajouté au panier" });
   } catch (error) {
-    console.error("Erreur panier:", error);
-    res.status(500).json({ error: error.message });
+    console.error("Erreur panier:", error.message);
+    res.status(500).json({ error: 'Erreur interne du serveur' });
   }
 };
 
@@ -105,11 +120,7 @@ exports.syncCartFromLocalStorage = async (req, res) => {
     const user = req.user;
     const { produits } = req.body;
 
-    console.log('=== SYNC CART ===');
-    console.log('User:', user.id);
-    console.log('Produits reçus:', JSON.stringify(produits, null, 2));
-
-    if (!user || !Array.isArray(produits)) {
+    if (!user || !Array.isArray(produits) || produits.length > 100) {
       return res.status(400).json({ error: "Requête invalide" });
     }
 
@@ -124,42 +135,24 @@ exports.syncCartFromLocalStorage = async (req, res) => {
     }
 
     for (const item of produits) {
-      // ✅ CORRECTION: Le frontend envoie probablement "id" et non "produitId"
-      const produitId = item.id || item.produitId;
-      const quantity = item.quantity || item.quantite || 1;
+      const produitId = toId(item?.id ?? item?.produitId);
+      const quantity = toQty(item?.quantity ?? item?.quantite);
+      if (!produitId || !quantity) continue;                       // ligne invalide ignorée
+      if (!(await Produit.findByPk(produitId))) continue;          // produit inexistant ignoré
 
-      console.log(`Processing: produitId=${produitId}, quantity=${quantity}`);
-
-      if (!produitId) {
-        console.error('produitId manquant pour:', item);
-        continue; // Passer au suivant si pas d'ID
-      }
-
-      const exist = await CartProduct.findOne({
-        where: { 
-          cartId: cart.id, 
-          produitId: produitId  // ✅ Utiliser la variable, pas item.id
-        }
-      });
-
+      const exist = await CartProduct.findOne({ where: { cartId: cart.id, produitId } });
       if (exist) {
-        exist.quantity += quantity;
+        exist.quantity = Math.min(exist.quantity + quantity, MAX_QTY);
         await exist.save();
-        console.log(`Updated: ${produitId}, nouvelle quantité: ${exist.quantity}`);
       } else {
-        await CartProduct.create({
-          cartId: cart.id,
-          produitId: produitId,  // ✅ Utiliser la variable
-          quantity: quantity
-        });
-        console.log(`Created: ${produitId}, quantité: ${quantity}`);
+        await CartProduct.create({ cartId: cart.id, produitId, quantity });
       }
     }
 
     res.status(200).json({ message: "Panier synchronisé avec succès" });
   } catch (error) {
-    console.error("Erreur sync panier:", error);
-    res.status(500).json({ error: error.message });
+    console.error("Erreur sync panier:", error.message);
+    res.status(500).json({ error: 'Erreur interne du serveur' });
   }
 };
 
@@ -167,8 +160,11 @@ exports.syncCartFromLocalStorage = async (req, res) => {
 exports.updateCartItem = async (req, res) => {
   try {
     const user = req.user;
-    const { produitId } = req.params;
-    const { quantity } = req.body;
+    const produitId = toId(req.params.produitId || req.params.productId);
+    const quantity = Number(req.body.quantity);
+    if (!produitId || !Number.isInteger(quantity) || quantity > MAX_QTY) {
+      return res.status(400).json({ error: 'Produit ou quantité invalide' });
+    }
 
     if (!user) return res.status(401).json({ error: 'Non autorisé' });
 
@@ -199,9 +195,10 @@ exports.updateCartItem = async (req, res) => {
 exports.removeFromCart = async (req, res) => {
   try {
     const user = req.user;
-    const { produitId } = req.params;
+    const produitId = toId(req.params.produitId || req.params.productId);
 
     if (!user) return res.status(401).json({ error: 'Non autorisé' });
+    if (!produitId) return res.status(400).json({ error: 'Produit invalide' });
 
     const cart = await Cart.findOne({ where: { userId: user.id } });
     if (!cart) return res.status(404).json({ error: 'Panier non trouvé' });

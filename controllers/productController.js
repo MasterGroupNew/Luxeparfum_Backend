@@ -3,6 +3,9 @@ const Category = require('../models/category');
 const { cloudinary } = require('../config/upload');
 const { Op } = require('sequelize');
 
+// Accepte uniquement une vraie URL http(s) (pas de base64 "data:", pas de chemin relatif)
+const isHttpUrl = (v) => typeof v === 'string' && /^https?:\/\/\S+$/i.test(v.trim()) && v.trim().length <= 255;
+
 // Ajouter un produit
 exports.createProduct = async (req, res) => {
   try {
@@ -32,6 +35,9 @@ exports.createProduct = async (req, res) => {
     if (req.file) {
       imagePath = req.file.path;       // URL publique Cloudinary
       imageId = req.file.filename;     // public_id Cloudinary
+    } else if (isHttpUrl(req.body.imagePath)) {
+      // ✅ Mode "URL" : l'admin colle un lien d'image (avant, il était ignoré → image vide)
+      imagePath = req.body.imagePath.trim();
     }
 
     const produit = await Produit.create({
@@ -83,19 +89,42 @@ exports.getProductById = async (req, res) => {
 exports.updateProduct = async (req, res) => {
   try {
     const { id } = req.params;
-    const { nom, description, prix, quantite, genre, categoryId } = req.body;
+    const { nom, description, prix, quantite, genre, categoryId, categorie } = req.body;
 
     const produit = await Produit.findByPk(id);
     if (!produit) return res.status(404).json({ error: 'Produit non trouvé' });
 
-    // Gestion de la nouvelle image
-    let updateData = { nom, description, prix, quantite, genre, categoryId };
+    const updateData = {};
+    if (nom !== undefined) updateData.nom = String(nom).trim();
+    if (description !== undefined) updateData.description = description;
+    if (prix !== undefined && prix !== '') updateData.prix = parseFloat(prix);
+    if (quantite !== undefined && quantite !== '') updateData.quantite = parseInt(quantite);
+    if (genre) updateData.genre = genre;
+
+    // ✅ Catégorie : le front envoie le NOM (categorie), pas l'id
+    if (categorie && String(categorie).trim()) {
+      const [category] = await Category.findOrCreate({
+        where: { nom: String(categorie).trim() },
+        defaults: { description: `Catégorie ${String(categorie).trim()}`, genre: genre || 'Mixte' }
+      });
+      updateData.categoryId = category.id;
+    } else if (categoryId) {
+      updateData.categoryId = categoryId;
+    }
+
+    // ✅ Image
     if (req.file) {
-      // Supprimer l’ancienne image Cloudinary si existante
-      if (produit.imageId) await cloudinary.uploader.destroy(produit.imageId);
+      // Nouveau fichier uploadé → on supprime l'ancien sur Cloudinary
+      if (produit.imageId) await cloudinary.uploader.destroy(produit.imageId).catch(() => {});
       updateData.imagePath = req.file.path;
       updateData.imageId = req.file.filename;
+    } else if (isHttpUrl(req.body.imagePath) && req.body.imagePath.trim() !== produit.imagePath) {
+      // Nouvelle URL collée par l'admin
+      if (produit.imageId) await cloudinary.uploader.destroy(produit.imageId).catch(() => {});
+      updateData.imagePath = req.body.imagePath.trim();
+      updateData.imageId = null;
     }
+    // sinon (champ vide, base64, inchangé) → on garde l'image existante
 
     await produit.update(updateData);
     res.json({ message: 'Produit mis à jour', produit });
@@ -112,7 +141,7 @@ exports.deleteProduct = async (req, res) => {
     if (!produit) return res.status(404).json({ error: 'Produit non trouvé' });
 
     // Supprimer l’image Cloudinary si existante
-    if (produit.imageId) await cloudinary.uploader.destroy(produit.imageId);
+    if (produit.imageId) await cloudinary.uploader.destroy(produit.imageId).catch(() => {});
 
     await produit.destroy();
     res.json({ message: 'Produit supprimé avec succès' });
@@ -125,24 +154,28 @@ exports.deleteProduct = async (req, res) => {
 // Filtrer les produits
 exports.filterProducts = async (req, res) => {
   try {
-    const { categorie, genre, page = 1, sort = 'ASC', limit = 10 } = req.body;
+    const { categorie, genre } = req.body;
+    // 🔒 Valeurs normalisées : tri en liste blanche, page/limite bornées
+    const sort = String(req.body.sort || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    const page = Math.max(parseInt(req.body.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.body.limit) || 10, 1), 50);
     const whereClause = {};
     if (categorie) whereClause.categoryId = categorie;
-    if (genre) whereClause.genre = genre;
+    if (genre && ['Homme', 'Femme', 'Mixte'].includes(genre)) whereClause.genre = genre;
 
     const offset = (page - 1) * limit;
     const products = await Produit.findAndCountAll({
       where: whereClause,
       order: [['prix', sort]],
-      limit: parseInt(limit),
-      offset: parseInt(offset),
+      limit,
+      offset,
       include: [{ model: Category, as: 'categorie', attributes: ['id', 'nom', 'genre'] }]
     });
 
     res.json({
       products: products.rows,
       total: products.count,
-      currentPage: parseInt(page),
+      currentPage: page,
       totalPages: Math.ceil(products.count / limit)
     });
   } catch (err) {

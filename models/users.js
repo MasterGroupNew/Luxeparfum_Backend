@@ -122,6 +122,16 @@ const User = sequelize.define(
 );
 
 /**
+ * 🔒 Le hash du mot de passe n'est JAMAIS sérialisé (res.json(user), include, etc.)
+ * Avant : login/register/addUser renvoyaient le hash bcrypt au navigateur.
+ */
+User.prototype.toJSON = function () {
+  const values = { ...this.get() };
+  delete values.password;
+  return values;
+};
+
+/**
  * Méthode pour vérifier si le mot de passe fourni correspond
  * @param {string} password - Mot de passe à vérifier
  * @returns {Promise<boolean>} - True si le mot de passe correspond
@@ -140,37 +150,36 @@ User.prototype.toSafeObject = function() {
 };
 
 /**
- * Créer l'utilisateur administrateur par défaut
+ * Créer le premier administrateur (uniquement si ADMIN_EMAIL et ADMIN_PASSWORD sont définis).
+ * ⚠️ Avant : un compte admin@example.com / admin123 était créé automatiquement
+ * et son mot de passe affiché dans les logs → accès admin pour tout le monde.
  */
-User.createAdminUser = async function() {
-  try {
-    const existingUser = await this.findOne({ where: { email: 'admin@example.com' } });
-    if (!existingUser) {
-      // Ne pas hasher le mot de passe ici car le hook beforeCreate le fera
-      await this.create({
-        nom: 'Admin',
-        prenoms: 'Super',
-        contact: '0123456789',
-        email: 'admin@example.com',
-        password: 'admin123', // Mot de passe en clair, sera hashé par le hook
-        role: 'admin',
-        photoUrl: null,
-        photoId: null,
-        street: null,
-        city: 'Abidjan',
-        postalCode: null,
-        country: 'Côte d\'Ivoire'
-      });
-      console.log('✅ Utilisateur administrateur créé avec succès');
-      console.log('📧 Email: admin@example.com');
-      console.log('🔑 Mot de passe: admin123');
-    } else {
-      console.log('ℹ️ L\'administrateur existe déjà');
-    }
-  } catch (error) {
-    console.error('❌ Erreur création admin:', error);
-    throw error;
+User.createAdminUser = async function () {
+  const email = process.env.ADMIN_EMAIL;
+  const password = process.env.ADMIN_PASSWORD;
+
+  if (!email || !password) {
+    console.log('ℹ️ ADMIN_EMAIL / ADMIN_PASSWORD non définis : aucun admin créé automatiquement');
+    return;
   }
+
+  const existingUser = await this.findOne({ where: { email } });
+  if (existingUser) {
+    console.log('ℹ️ L\'administrateur existe déjà');
+    return;
+  }
+
+  await this.create({
+    nom: 'Admin',
+    prenoms: 'Super',
+    contact: process.env.ADMIN_CONTACT || '0100000000',
+    email,
+    password, // hashé par le hook beforeCreate
+    role: 'admin',
+    city: 'Abidjan',
+    country: 'Côte d\'Ivoire'
+  });
+  console.log('✅ Administrateur créé :', email);
 };
 
 module.exports = User;  

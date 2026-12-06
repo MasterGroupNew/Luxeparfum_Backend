@@ -9,6 +9,9 @@ const { upload } = require('../config/upload');
 // =====================
 router.post('/register', upload.single('photo'), authController.register);
 router.post('/login', authController.login);
+// Mot de passe oublié : 1) demande du code par email  2) code + nouveau mot de passe
+router.post('/forgot-password', authController.forgotPassword);
+router.post('/reset-password-with-code', authController.resetPasswordWithCode);
 
 // =====================
 // UTILISATEUR CONNECTÉ

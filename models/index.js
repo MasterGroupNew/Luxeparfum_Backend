@@ -14,6 +14,7 @@ const OrderProducts = require('./orderProducts');
 const Cart = require('./cart');
 const CartProduct = require('./cartProduct');
 const Category = require('./category');
+const PasswordReset = require('./passwordReset');
 
 // =====================
 // DÉFINITION DES RELATIONS
@@ -117,7 +118,8 @@ const initializeModels = async (options = {}) => {
       OrderProducts,
       Cart,
       CartProduct,
-      Category
+      Category,
+      PasswordReset
     };
   } catch (error) {
     console.error('❌ Erreur lors de la synchronisation:', error);
@@ -154,6 +156,7 @@ module.exports = {
   Cart,
   CartProduct,
   Category,
+  PasswordReset,
   initializeModels,
   closeConnection
 };

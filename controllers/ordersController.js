@@ -14,6 +14,53 @@ const safeParse = (txt) => {
   try { return txt ? JSON.parse(txt) : {}; } catch { return {}; }
 };
 
+// ---------- Gestion du stock ----------
+class StockError extends Error {
+  constructor(message, status = 409) { super(message); this.status = status; }
+}
+
+/**
+ * Verrouille les produits (SELECT ... FOR UPDATE), vérifie le stock puis le décrémente.
+ * À appeler DANS une transaction : deux clients qui commandent le dernier flacon en même temps
+ * ne peuvent pas tous les deux l'obtenir.
+ * @param {Map<number, number>} quantites  produitId → quantité demandée
+ */
+const reserverStock = async (quantites, t) => {
+  const ids = [...quantites.keys()].sort((a, b) => a - b); // ordre fixe → pas d'interblocage
+  const produits = await Produit.findAll({
+    where: { id: { [Op.in]: ids } },
+    order: [['id', 'ASC']],
+    transaction: t,
+    lock: t.LOCK.UPDATE
+  });
+  if (produits.length !== ids.length) {
+    throw new StockError('Un ou plusieurs produits sont introuvables', 404);
+  }
+  for (const p of produits) {
+    const demande = quantites.get(p.id);
+    if (p.quantite < demande) {
+      throw new StockError(
+        p.quantite > 0
+          ? `Stock insuffisant pour « ${p.nom} » : ${p.quantite} disponible(s), ${demande} demandé(s).`
+          : `« ${p.nom} » est en rupture de stock.`
+      );
+    }
+  }
+  for (const p of produits) {
+    await p.decrement('quantite', { by: quantites.get(p.id), transaction: t });
+  }
+  return produits;
+};
+
+/** Remet en stock les articles d'une commande (annulation, suppression, modification). */
+const remettreEnStock = async (orderId, t) => {
+  const lignes = await OrderProducts.findAll({ where: { orderId }, transaction: t });
+  for (const ligne of lignes) {
+    await Produit.increment('quantite', { by: ligne.quantite, where: { id: ligne.produitId }, transaction: t });
+  }
+  return lignes;
+};
+
 const includeProduits = {
   model: Produit,
   as: 'produits',
@@ -80,11 +127,8 @@ exports.createOrder = async (req, res) => {
 
   try {
     const ids = [...quantites.keys()];
-    const produits = await Produit.findAll({ where: { id: { [Op.in]: ids } }, transaction: t });
-    if (produits.length !== ids.length) {
-      await t.rollback();
-      return res.status(404).json({ error: 'Un ou plusieurs produits sont introuvables' });
-    }
+    // 📦 Vérifie le stock et le décrémente (lève StockError si insuffisant)
+    const produits = await reserverStock(quantites, t);
 
     // 🔒 Le total est TOUJOURS calculé avec les prix de la base (jamais ceux envoyés par le client)
     const total = produits.reduce((sum, p) => sum + p.prix * quantites.get(p.id), 0);
@@ -133,6 +177,7 @@ exports.createOrder = async (req, res) => {
     });
   } catch (err) {
     await t.rollback().catch(() => {});
+    if (err instanceof StockError) return res.status(err.status).json({ error: err.message });
     console.error('Erreur createOrder:', err.name, err.message); // pas de données client dans les logs
     return res.status(500).json({ error: 'Erreur lors de la création de la commande' });
   }
@@ -206,18 +251,20 @@ exports.getOrderById = async (req, res) => {
   }
 };
 
-// ➤ Supprimer une commande (ADMIN)
+// ➤ Supprimer une commande (ADMIN) — remet les articles en stock (sauf si déjà annulée)
 exports.deleteOrder = async (req, res) => {
   const t = await sequelize.transaction();
   try {
     const { id } = req.params;
-    await OrderProducts.destroy({ where: { orderId: id }, transaction: t });
-    const deleted = await Order.destroy({ where: { id }, transaction: t });
-
-    if (!deleted) {
+    const order = await Order.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
+    if (!order) {
       await t.rollback();
       return res.status(404).json({ error: 'Commande non trouvée' });
     }
+
+    if (order.statut !== 'annulée') await remettreEnStock(order.id, t);
+    await OrderProducts.destroy({ where: { orderId: id }, transaction: t });
+    await order.destroy({ transaction: t });
 
     await t.commit();
     res.json({ message: 'Commande supprimée avec succès' });
@@ -228,22 +275,38 @@ exports.deleteOrder = async (req, res) => {
   }
 };
 
-// ➤ Changer le statut (ADMIN) — valeurs autorisées uniquement
+// ➤ Changer le statut (ADMIN) — valeurs autorisées uniquement.
+//    Annuler remet les articles en stock ; réactiver une commande annulée les réserve de nouveau.
 exports.updateOrderStatus = async (req, res) => {
+  const { status } = req.body;
+  if (!STATUTS.includes(status)) {
+    return res.status(400).json({ error: `Statut invalide. Valeurs : ${STATUTS.join(', ')}` });
+  }
+
+  const t = await sequelize.transaction();
   try {
-    const { status } = req.body;
-    if (!STATUTS.includes(status)) {
-      return res.status(400).json({ error: `Statut invalide. Valeurs : ${STATUTS.join(', ')}` });
+    const order = await Order.findByPk(req.params.id, { transaction: t, lock: t.LOCK.UPDATE });
+    if (!order) {
+      await t.rollback();
+      return res.status(404).json({ error: 'Commande non trouvée' });
     }
 
-    const order = await Order.findByPk(req.params.id);
-    if (!order) return res.status(404).json({ error: 'Commande non trouvée' });
+    const avant = order.statut;
+    if (status === 'annulée' && avant !== 'annulée') {
+      await remettreEnStock(order.id, t);
+    } else if (avant === 'annulée' && status !== 'annulée') {
+      const lignes = await OrderProducts.findAll({ where: { orderId: order.id }, transaction: t });
+      await reserverStock(new Map(lignes.map((l) => [l.produitId, l.quantite])), t);
+    }
 
     order.statut = status;
-    await order.save();
+    await order.save({ transaction: t });
 
+    await t.commit();
     res.json({ message: 'Statut de la commande mis à jour', order });
   } catch (err) {
+    await t.rollback().catch(() => {});
+    if (err instanceof StockError) return res.status(err.status).json({ error: err.message });
     console.error('Erreur updateOrderStatus:', err.message);
     res.status(500).json({ error: 'Erreur interne du serveur' });
   }
@@ -277,10 +340,15 @@ exports.updateOrderDetails = async (req, res) => {
       lignes.set(produitId, (lignes.get(produitId) || 0) + quantite);
     }
 
-    const existants = await Produit.findAll({ where: { id: { [Op.in]: [...lignes.keys()] } }, transaction: t });
-    if (existants.length !== lignes.size) {
-      await t.rollback();
-      return res.status(404).json({ error: 'Un ou plusieurs produits sont introuvables' });
+    // 📦 Une commande active détient du stock : on rend l'ancien contenu puis on réserve le nouveau.
+    //    Une commande annulée ne détient rien : on vérifie seulement que les produits existent.
+    let existants;
+    if (order.statut === 'annulée') {
+      existants = await Produit.findAll({ where: { id: { [Op.in]: [...lignes.keys()] } }, transaction: t });
+      if (existants.length !== lignes.size) throw new StockError('Un ou plusieurs produits sont introuvables', 404);
+    } else {
+      await remettreEnStock(order.id, t);
+      existants = await reserverStock(lignes, t);
     }
 
     await OrderProducts.destroy({ where: { orderId: id }, transaction: t });
@@ -296,6 +364,7 @@ exports.updateOrderDetails = async (req, res) => {
     res.json({ message: 'Détails de la commande mis à jour', order });
   } catch (err) {
     await t.rollback().catch(() => {});
+    if (err instanceof StockError) return res.status(err.status).json({ error: err.message });
     console.error('Erreur updateOrderDetails:', err.message);
     res.status(500).json({ error: 'Erreur interne du serveur' });
   }

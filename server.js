@@ -53,6 +53,16 @@ const apiLimiter = rateLimit({
   windowMs: 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false,
   message: limiterMessage('Trop de requêtes. Ralentissez un peu.')
 });
+const forgotLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false,
+  message: limiterMessage('Trop de demandes de code. Réessayez dans une heure.')
+});
+const resetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
+  message: limiterMessage('Trop de tentatives. Réessayez dans 15 minutes.')
+});
+app.use('/api/auth/forgot-password', forgotLimiter);
+app.use('/api/auth/reset-password-with-code', resetLimiter);
 app.use('/api/auth/login', loginLimiter);
 app.use('/api/auth/register', registerLimiter);
 app.use('/api', apiLimiter);

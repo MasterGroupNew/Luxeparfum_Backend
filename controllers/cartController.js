@@ -142,8 +142,12 @@ exports.syncCartFromLocalStorage = async (req, res) => {
 
       const exist = await CartProduct.findOne({ where: { cartId: cart.id, produitId } });
       if (exist) {
-        exist.quantity = Math.min(exist.quantity + quantity, MAX_QTY);
-        await exist.save();
+        // 🔁 Fusion idempotente : on garde la plus grande quantité (avant : addition à chaque
+        // connexion → le panier gonflait à chaque login). Se reconnecter ne change plus rien.
+        if (quantity > exist.quantity) {
+          exist.quantity = quantity;
+          await exist.save();
+        }
       } else {
         await CartProduct.create({ cartId: cart.id, produitId, quantity });
       }

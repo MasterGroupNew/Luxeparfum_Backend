@@ -1,6 +1,8 @@
 const bcrypt = require('bcrypt');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
-const { User } = require('../models/index');
+const { User, PasswordReset } = require('../models/index');
+const { sendResetCodeEmail } = require('../services/mailer');
 const { Op } = require('sequelize');
 const { cloudinary } = require('../config/upload');
 
@@ -11,7 +13,8 @@ const ROLES = ['user', 'admin'];
 const clean = (v) => (typeof v === 'string' ? v.trim() : v);
 const isNonEmptyString = (v) => typeof v === 'string' && v.trim().length > 0;
 // bcrypt ignore tout ce qui dépasse 72 octets → on limite pour éviter la troncature silencieuse
-const isValidPassword = (v) => typeof v === 'string' && v.length >= 6 && v.length <= 72;
+const MIN_PASSWORD = 8;
+const isValidPassword = (v) => typeof v === 'string' && v.length >= MIN_PASSWORD && v.length <= 72;
 
 // Ne garde que les champs réellement fournis (évite d'écraser des colonnes avec undefined)
 const pickDefined = (obj) =>
@@ -38,7 +41,7 @@ exports.register = async (req, res) => {
       return res.status(400).json({ error: 'Tous les champs obligatoires doivent être remplis.' });
     }
     if (!isValidPassword(password)) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 6 et 72 caractères.' });
+      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
     }
 
     const existingUser = await User.findOne({
@@ -120,7 +123,7 @@ exports.addUser = async (req, res) => {
       return res.status(400).json({ error: 'Tous les champs sont obligatoires.' });
     }
     if (!isValidPassword(password)) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 6 et 72 caractères.' });
+      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
     }
     const finalRole = role || 'user';
     if (!ROLES.includes(finalRole)) {
@@ -196,7 +199,7 @@ exports.updateUser = async (req, res) => {
       return res.status(400).json({ error: 'Vous ne pouvez pas modifier votre propre rôle.' });
     }
     if (password && !isValidPassword(password)) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 6 et 72 caractères.' });
+      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
     }
 
     const updatedData = pickDefined({
@@ -306,7 +309,7 @@ exports.changePassword = async (req, res) => {
       return res.status(400).json({ error: 'Les deux champs sont obligatoires.' });
     }
     if (!isValidPassword(newPassword)) {
-      return res.status(400).json({ error: 'Le nouveau mot de passe doit contenir entre 6 et 72 caractères.' });
+      return res.status(400).json({ error: 'Le nouveau mot de passe doit contenir entre 8 et 72 caractères.' });
     }
 
     const valid = await bcrypt.compare(currentPassword, user.password);
@@ -354,7 +357,7 @@ exports.resetPassword = async (req, res) => {
       return res.status(400).json({ error: 'Identifiant et nouveau mot de passe sont requis.' });
     }
     if (!isValidPassword(newPassword)) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 6 et 72 caractères.' });
+      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
     }
 
     const id = identifier.trim();
@@ -368,5 +371,102 @@ exports.resetPassword = async (req, res) => {
   } catch (err) {
     console.error('Erreur resetPassword:', err.message);
     res.status(400).json({ error: err.message });
+  }
+};
+
+// =====================
+// MOT DE PASSE OUBLIÉ (public) — par code à 6 chiffres envoyé par email
+// =====================
+const RESET_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const RESET_RESEND_COOLDOWN_MS = 60 * 1000; // 1 renvoi / minute
+const RESET_MAX_ATTEMPTS = 5;
+
+// Étape 1 : demande du code. Réponse TOUJOURS identique (compte existant ou non)
+// pour ne pas révéler quels emails / numéros ont un compte.
+exports.forgotPassword = async (req, res) => {
+  const generic = {
+    message: 'Si un compte correspond, un code de vérification vient d\'être envoyé à son adresse email.'
+  };
+
+  try {
+    const { identifier } = req.body;
+    if (!isNonEmptyString(identifier)) {
+      return res.status(400).json({ error: 'Email ou numéro de téléphone requis.' });
+    }
+
+    const id = identifier.trim();
+    const user = await User.findOne({ where: { [Op.or]: [{ email: id }, { contact: id }] } });
+
+    if (user && user.active !== false) {
+      const last = await PasswordReset.findOne({
+        where: { userId: user.id },
+        order: [['createdAt', 'DESC']]
+      });
+      const tropTot = last && Date.now() - new Date(last.createdAt).getTime() < RESET_RESEND_COOLDOWN_MS;
+
+      if (!tropTot) {
+        const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+        await PasswordReset.destroy({ where: { userId: user.id } }); // un seul code actif à la fois
+        await PasswordReset.create({
+          userId: user.id,
+          codeHash: await bcrypt.hash(code, 10),
+          expiresAt: new Date(Date.now() + RESET_CODE_TTL_MS)
+        });
+        // Non attendu volontairement : le temps de réponse ne dépend pas de l'existence du compte
+        sendResetCodeEmail({ to: user.email, name: user.prenoms, code });
+      }
+    }
+
+    return res.json(generic);
+  } catch (err) {
+    console.error('Erreur forgotPassword:', err.message);
+    return res.json(generic); // même réponse : on ne divulgue pas les erreurs internes
+  }
+};
+
+// Étape 2 : vérifie le code ET applique le nouveau mot de passe
+exports.resetPasswordWithCode = async (req, res) => {
+  const invalid = () => res.status(400).json({ error: 'Code invalide ou expiré.' });
+
+  try {
+    const { identifier, code, newPassword } = req.body;
+
+    if (!isNonEmptyString(identifier) || typeof code !== 'string' || !newPassword) {
+      return res.status(400).json({ error: 'Identifiant, code et nouveau mot de passe requis.' });
+    }
+    if (!isValidPassword(newPassword)) {
+      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
+    }
+
+    const id = identifier.trim();
+    const user = await User.findOne({ where: { [Op.or]: [{ email: id }, { contact: id }] } });
+    if (!user || user.active === false) return invalid();
+
+    const reset = await PasswordReset.findOne({
+      where: { userId: user.id },
+      order: [['createdAt', 'DESC']]
+    });
+    if (!reset) return invalid();
+
+    // Expiré ou trop d'essais : le code est détruit, il faut en redemander un
+    if (new Date(reset.expiresAt) < new Date() || reset.attempts >= RESET_MAX_ATTEMPTS) {
+      await PasswordReset.destroy({ where: { userId: user.id } });
+      return invalid();
+    }
+
+    const ok = /^\d{6}$/.test(code.trim()) && (await bcrypt.compare(code.trim(), reset.codeHash));
+    if (!ok) {
+      await reset.increment('attempts');
+      return invalid();
+    }
+
+    user.password = newPassword; // hook beforeUpdate → hash
+    await user.save();
+    await PasswordReset.destroy({ where: { userId: user.id } }); // code à usage unique
+
+    return res.json({ message: 'Mot de passe réinitialisé avec succès' });
+  } catch (err) {
+    console.error('Erreur resetPasswordWithCode:', err.message);
+    return res.status(500).json({ error: 'Erreur interne du serveur' });
   }
 };

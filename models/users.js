@@ -45,7 +45,7 @@ const User = sequelize.define(
       type: DataTypes.STRING, 
       allowNull: false,
       validate: {
-        len: [6, 100] // Minimum 6 caractères pour le mot de passe
+        len: [8, 100] // Minimum 8 caractères (les anciens mots de passe plus courts restent valides pour se connecter)
       }
     },
     role: { 

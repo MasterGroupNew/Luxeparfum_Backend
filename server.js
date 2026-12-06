@@ -11,6 +11,7 @@ const productRoutes = require('./routes/product.routes');
 const ordersRoutes = require('./routes/orders.route');
 const panierRoutes = require('./routes/cart.routes');
 const categoryRoutes = require('./routes/category.route');
+const publiciteRoutes = require('./routes/publicite.routes');
 
 const app = express();
 
@@ -104,6 +105,7 @@ app.use('/api/products', productRoutes);
 app.use('/api/orders', ordersRoutes);
 app.use('/api/cart', panierRoutes);
 app.use('/api/categories', categoryRoutes);
+app.use('/api/publicites', publiciteRoutes);
 
 // Route 404 - DOIT ÊTRE APRÈS toutes les routes définies
 app.use((req, res, next) => {

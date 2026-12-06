@@ -105,7 +105,7 @@ app.use('/api/products', productRoutes);
 app.use('/api/orders', ordersRoutes);
 app.use('/api/cart', panierRoutes);
 app.use('/api/categories', categoryRoutes);
-app.use('/api/publicites', publiciteRoutes);
+app.use('/api/bandeaux', publiciteRoutes); // pas « publicites » : bloqué par les bloqueurs de pub
 
 // Route 404 - DOIT ÊTRE APRÈS toutes les routes définies
 app.use((req, res, next) => {

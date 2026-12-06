@@ -3,13 +3,16 @@ const router = express.Router();
 const publiciteController = require('../controllers/publiciteController');
 const auth = require('../middleware/auth.middleware');
 
-// Public : seulement les pubs actives et dans leur période (bandeau du site)
-router.get('/active', publiciteController.getActivePublicites);
+// ⚠️ Noms de chemins volontairement neutres : les bloqueurs de publicité (uBlock, AdBlock, Brave…)
+// bloquent les adresses contenant « publicite », « ads », « banner »… (ERR_BLOCKED_BY_CLIENT).
+
+// Public : seulement le bandeau en cours (actif et dans sa période)
+router.get('/current', publiciteController.getActivePublicites);
 
 // Admin uniquement
-router.get('/get_publicites', auth(['admin']), publiciteController.getPublicites);
-router.post('/add_publicite', auth(['admin']), publiciteController.addPublicite);
-router.put('/update_publicite/:id', auth(['admin']), publiciteController.updatePublicite);
-router.delete('/delete_publicite/:id', auth(['admin']), publiciteController.deletePublicite);
+router.get('/list', auth(['admin']), publiciteController.getPublicites);
+router.post('/create', auth(['admin']), publiciteController.addPublicite);
+router.put('/update/:id', auth(['admin']), publiciteController.updatePublicite);
+router.delete('/remove/:id', auth(['admin']), publiciteController.deletePublicite);
 
 module.exports = router;
